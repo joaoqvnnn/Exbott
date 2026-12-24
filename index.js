@@ -33,10 +33,11 @@ app.listen(PORT, () => console.log('Rodando na porta ' + PORT));
 
 const tg = new TelegramBot(TG_TOKEN, { polling: true });
 
-// ================= ESTADO =================
+// ================= ESTADO GLOBAL =================
 let sock = null;
 let conectado = false;
 let pareando = false;
+let conectando = false;
 
 const DB_FILE = './data.json';
 let db = {
@@ -82,13 +83,12 @@ let db = {
     maxPix: 500.0,
     bonusInicial: 1.0,
     timeoutBonusMs: 80000,
-    canalLink: 'https://whatsapp.com/channel/SEU_CANAL',
-    grupoLink: 'https://chat.whatsapp.com/SEU_GRUPO',
     suporteLink: 'https://t.me/contato_suporte'
   }
 };
 
-const estados = {}; // numero -> { tipo, dados, timer }
+const estados = {};
+const menuCache = {};
 
 // ================= PERSISTÊNCIA =================
 function loadLocal() {
@@ -137,7 +137,6 @@ async function saveData() {
   }
 }
 
-// ================= AUTH MONGO (SESSÃO WHATSAPP) =================
 async function restoreAuthFromMongo() {
   if (!MONGODB_URI) return;
   try {
@@ -174,7 +173,7 @@ async function syncAuthToMongo() {
   }
 }
 
-// ================= USUÁRIOS =================
+// ================= UTIL =================
 function getUser(num) {
   if (!db.users[num]) {
     db.users[num] = {
@@ -199,6 +198,15 @@ function limparEstado(num) {
   delete estados[num];
 }
 
+function parseParamsId(paramsJson) {
+  if (!paramsJson) return null;
+  try {
+    return JSON.parse(paramsJson).id;
+  } catch {
+    return paramsJson;
+  }
+}
+
 // ================= TELEGRAM =================
 function isAdmin(chatId) {
   return !ADMIN_ID || String(chatId) === ADMIN_ID;
@@ -208,10 +216,10 @@ tg.onText(/^\/start(?:\s+(\d+))?/, async (msg, match) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return tg.sendMessage(chatId, '⛔ Acesso negado.');
   const numero = match[1];
-  if (numero) return iniciarWhats(numero.replace(/\D/g, ''), chatId);
+  if (numero) return iniciarWhats(numero.replace(/\D/g, ''), chatId, true);
   tg.sendMessage(
     chatId,
-`👋 Bot de pareamento WhatsApp
+`👋 *Pareamento WhatsApp*
 
 1) Envie: /pair 554499999999 (seu número com DDI+DDD)
 2) Ou: /start 554499999999
@@ -222,7 +230,8 @@ Comandos admin:
 /saldo NUMERO VALOR — add saldo
 /bonus NUMERO VALOR — add bônus
 /broadcast TEXTO — enviar a todos
-/revoke — apagar sessão local/mongo`
+/revoke — apagar sessão local/mongo`,
+    { parse_mode: 'Markdown' }
   );
 });
 
@@ -232,7 +241,7 @@ tg.onText(/^\/(pair|parear)\s*(\d+)/, async (msg, match) => {
   const numero = match[2].replace(/\D/g, '');
   if (conectado) return tg.sendMessage(chatId, '✅ WhatsApp já conectado.');
   if (pareando) return tg.sendMessage(chatId, '⏳ Já existe um pareamento em andamento.');
-  await iniciarWhats(numero, chatId);
+  await iniciarWhats(numero, chatId, true);
 });
 
 tg.onText(/^\/status/, (msg) => {
@@ -243,10 +252,14 @@ tg.onText(/^\/status/, (msg) => {
 tg.onText(/^\/desconectar/, async (msg) => {
   if (!isAdmin(msg.chat.id)) return;
   try {
-    if (sock) await sock.logout();
+    if (sock) {
+      sock.ev.removeAllListeners();
+      await sock.logout();
+    }
   } catch (e) {}
   conectado = false;
   pareando = false;
+  conectando = false;
   tg.sendMessage(msg.chat.id, '✅ Desconectado.');
 });
 
@@ -274,6 +287,7 @@ tg.onText(/^\/bonus\s+(\d+)\s+([\d.,]+)/, async (msg, match) => {
 
 tg.onText(/^\/broadcast\s+(.+)/, async (msg, match) => {
   if (!isAdmin(msg.chat.id)) return;
+  if (!sock || !conectado) return tg.sendMessage(msg.chat.id, '❌ WhatsApp não conectado.');
   const texto = match[1];
   let enviados = 0;
   for (const num of Object.keys(db.users)) {
@@ -290,80 +304,143 @@ tg.onText(/^\/revoke/, async (msg) => {
   try {
     if (fs.existsSync('./auth')) fs.rmSync('./auth', { recursive: true, force: true });
   } catch (e) {}
+  if (MONGODB_URI) {
+    try {
+      const client = new MongoClient(MONGODB_URI);
+      await client.connect();
+      await client.db('zapbot').collection('wa_auth').deleteMany({});
+      await client.close();
+    } catch (e) {}
+  }
   conectado = false;
   pareando = false;
-  tg.sendMessage(msg.chat.id, '✅ Sessão local apagada. Reinicie o serviço e pareie de novo.');
+  conectando = false;
+  tg.sendMessage(msg.chat.id, '✅ Sessão apagada. Rode /pair NUMERO para gerar novo código.');
 });
 
 // ================= BAILEYS =================
-async function iniciarWhats(numero, chatId) {
-  pareando = true;
+async function iniciarWhats(numero, chatId, pedirCodigo = true) {
+  if (conectando) return;
+  conectando = true;
+
   try {
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+        sock.end(undefined);
+      } catch (e) {}
+      sock = null;
+    }
+
     await restoreAuthFromMongo();
     const { state, saveCreds } = await useMultiFileAuthState('./auth');
     const { version } = await fetchLatestBaileysVersion();
 
-    sock = makeWASocket({
+    const currentSock = makeWASocket({
       version,
       auth: state,
       printQRInTerminal: false,
       logger: pino({ level: 'silent' }),
       browser: Browsers.ubuntu('Chrome'),
-      markOnlineOnConnect: true
+      markOnlineOnConnect: true,
+      syncFullHistory: false
     });
 
-    sock.ev.on('creds.update', async () => {
+    sock = currentSock;
+    conectando = false;
+
+    currentSock.ev.on('creds.update', async () => {
       await saveCreds();
       await syncAuthToMongo();
     });
 
-    if (!sock.authState.creds.registered) {
+    if (!currentSock.authState.creds.registered && pedirCodigo && numero) {
+      pareando = true;
       setTimeout(async () => {
         try {
-          const codigo = await sock.requestPairingCode(numero);
+          if (sock !== currentSock) return;
+          if (currentSock.authState.creds.registered) return;
+          const codigo = await currentSock.requestPairingCode(numero);
           pareando = false;
-          tg.sendMessage(
-            chatId,
+          if (chatId) {
+            tg.sendMessage(
+              chatId,
 `🔑 *Código de pareamento:* \`${codigo}\`
 
 📱 Abra o WhatsApp → Configurações → Dispositivos Conectados → Conectar com número de telefone → digite o código acima.
 
 ⚠️ O código expira rápido. Se der erro, rode /pair novamente.`,
-            { parse_mode: 'Markdown' }
-          );
+              { parse_mode: 'Markdown' }
+            );
+          }
         } catch (e) {
           pareando = false;
-          tg.sendMessage(chatId, '❌ Erro ao gerar código: ' + e.message);
+          if (chatId) tg.sendMessage(chatId, '❌ Erro ao gerar código: ' + e.message);
         }
       }, 3500);
     } else {
       pareando = false;
     }
 
-    sock.ev.on('connection.update', async (u) => {
+    currentSock.ev.on('connection.update', async (u) => {
       const { connection, lastDisconnect } = u;
+
       if (connection === 'open') {
         conectado = true;
         pareando = false;
+        conectando = false;
         await syncAuthToMongo();
-        tg.sendMessage(chatId, '✅ WhatsApp conectado com sucesso!');
+        if (chatId) {
+          tg.sendMessage(chatId, '✅ WhatsApp conectado com sucesso!');
+        } else if (ADMIN_ID) {
+          tg.sendMessage(ADMIN_ID, '✅ WhatsApp reconectado com sucesso!');
+        }
       }
+
       if (connection === 'close') {
         conectado = false;
-        pareando = false;
         const code = lastDisconnect?.error?.output?.statusCode;
-        tg.sendMessage(chatId, `⚠️ Conexão fechada (${code || 'sem código'}). Envie /pair NUMERO para reconectar.`);
+
+        // 🔄 515 = restartRequired após pareamento — reconecta na hora!
+        if (code === DisconnectReason.restartRequired || code === 515) {
+          if (chatId) tg.sendMessage(chatId, '🔄 Pareamento aceito! Reconectando...');
+          setTimeout(() => {
+            iniciarWhats(numero, chatId, false);
+          }, 1500);
+          return;
+        }
+
+        if (code === DisconnectReason.loggedOut || code === 401) {
+          pareando = false;
+          conectando = false;
+          if (chatId) tg.sendMessage(chatId, '❌ Sessão encerrada. Envie /pair NUMERO.');
+          return;
+        }
+
+        // Se já está registrado, tenta reconectar automaticamente em quedas normais
+        if (currentSock.authState.creds.registered) {
+          pareando = false;
+          setTimeout(() => {
+            iniciarWhats(numero, chatId, false);
+          }, 3000);
+        } else {
+          pareando = false;
+          conectando = false;
+          if (chatId) {
+            tg.sendMessage(chatId, `⚠️ Conexão fechada (${code || 'sem código'}). Envie /pair NUMERO para reconectar.`);
+          }
+        }
       }
     });
 
-    sock.ev.on('messages.upsert', async ({ messages }) => {
+    currentSock.ev.on('messages.upsert', async ({ messages }) => {
       const m = messages[0];
       if (!m?.message || m.key.fromMe) return;
       const jid = m.key.remoteJid;
       if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') return;
 
-      const numero = jid.split('@')[0];
-      const user = getUser(numero);
+      const numeroMsg = jid.split('@')[0];
+      const user = getUser(numeroMsg);
 
       const texto =
         m.message.conversation ||
@@ -378,25 +455,20 @@ async function iniciarWhats(numero, chatId) {
       const listaId =
         m.message.listResponseMessage?.singleSelectReply?.selectedRowId;
 
-      await router(numero, jid, user, texto.trim(), botaoId, listaId);
+      await router(numeroMsg, jid, user, texto.trim(), botaoId, listaId);
     });
   } catch (e) {
+    conectando = false;
     pareando = false;
-    tg.sendMessage(chatId, '❌ Erro Baileys: ' + e.message);
+    if (chatId) tg.sendMessage(chatId, '❌ Erro Baileys: ' + e.message);
   }
 }
 
-function parseParamsId(paramsJson) {
-  if (!paramsJson) return null;
-  try {
-    return JSON.parse(paramsJson).id;
-  } catch {
-    return paramsJson;
+// ================= ENVIO =================
+async function sendButtons(jid, text, footer, buttons, numero = null) {
+  if (numero && buttons?.length) {
+    menuCache[numero] = buttons;
   }
-}
-
-// ================= ENVIO DE MENSAGENS =================
-async function sendButtons(jid, text, footer, buttons) {
   try {
     const msg = generateWAMessageFromContent(
       jid,
@@ -416,7 +488,6 @@ async function sendButtons(jid, text, footer, buttons) {
     );
     await sock.relayMessage(jid, msg.message, { messageId: msg.key.id });
   } catch (e) {
-    // Fallback texto se o cliente não renderizar buttonsMessage
     const linhas = buttons.map((b, i) => `${i + 1}️⃣ ${b.text}`).join('\n');
     await sock.sendMessage(jid, {
       text: `${text}\n\n${footer || ''}\n\n${linhas}\n\nResponda com o número da opção.`
@@ -450,15 +521,40 @@ async function sendList(jid, title, description, buttonText, sections) {
 async function router(numero, jid, user, texto, botaoId, listaId) {
   const st = estados[numero];
 
-  // Se está esperando valor (PIX ou bônus), texto vira número; botão vira erro NaN
+  // ===== AGUARDANDO VALOR PIX =====
   if (st?.tipo === 'AGUARDANDO_VALOR_PIX') {
-    if (botaoId || listaId) return avisoValorInvalidoPix(numero, jid);
+    if (/^(menu|cancelar|sair)$/i.test(texto)) {
+      limparEstado(numero);
+      await sock.sendMessage(jid, { text: '❌ Operação cancelada.' });
+      return enviarMenu(jid, user);
+    }
+    if (botaoId || listaId) return avisoValorInvalidoPix(jid);
     return processarValorPix(numero, jid, user, texto);
   }
 
+  // ===== AGUARDANDO CONVERSÃO BÔNUS =====
   if (st?.tipo === 'AGUARDANDO_CONVERSAO_BONUS') {
-    if (botaoId || listaId) return avisoConversaoInvalida(numero, jid, user);
+    if (/^(menu|cancelar|sair)$/i.test(texto)) {
+      limparEstado(numero);
+      await sock.sendMessage(jid, { text: '❌ Conversão cancelada.' });
+      return enviarMenu(jid, user);
+    }
+    if (botaoId || listaId) return avisoConversaoInvalida(jid);
     return processarConversaoBonus(numero, jid, user, texto);
+  }
+
+  // ===== CONFIRMANDO COMPRA =====
+  if (st?.tipo === 'CONFIRMANDO_COMPRA') {
+    if (botaoId) return handleBotao(numero, jid, user, botaoId);
+    if (/^(1|sim|confirmar|s)$/i.test(texto)) return confirmarCompra(numero, jid, user, null);
+    if (/^(2|nao|não|cancelar|n)$/i.test(texto)) return cancelarCompra(numero, jid, user);
+  }
+
+  // ===== CONFIRMANDO CONVERSÃO =====
+  if (st?.tipo === 'CONFIRMANDO_CONVERSAO') {
+    if (botaoId) return handleBotao(numero, jid, user, botaoId);
+    if (/^(1|sim|confirmar|s)$/i.test(texto)) return confirmarConversao(numero, jid, user);
+    if (/^(2|nao|não|cancelar|n)$/i.test(texto)) return cancelarConversao(numero, jid, user);
   }
 
   // Comandos de texto
@@ -473,7 +569,14 @@ async function router(numero, jid, user, texto, botaoId, listaId) {
   // Itens de lista
   if (listaId) return handleLista(numero, jid, user, listaId);
 
-  // Fallback
+  // Fallback por número (se botões não renderizaram)
+  if (/^\d+$/.test(texto) && menuCache[numero]) {
+    const idx = parseInt(texto, 10) - 1;
+    const btn = menuCache[numero][idx];
+    if (btn) return handleBotao(numero, jid, user, btn.id);
+  }
+
+  // Fallback geral
   return enviarMenu(jid, user);
 }
 
@@ -481,17 +584,20 @@ async function router(numero, jid, user, texto, botaoId, listaId) {
 async function enviarMenu(jid, user) {
   await sendButtons(
     jid,
-`🚀 *STREAMINGS COM PREÇO DE REVENDA!*
+`🫡 *BEM-VINDO(A)!*
 
-Tenha acesso a contas de diversos serviços com preços especiais para uso próprio ou revenda. 💰
+🚀 *STREAMINGS COM PREÇO DE REVENDA!*
 
-⚠️ Reembolso somente em saldo.
+Acesse contas de diversos serviços com preços especiais para uso próprio ou revenda. 💰
+
+⚠️ *Reembolso somente em saldo.*
 
 ━━━━━━━━━━━━━━━━━━━━
 👤 *NÚMERO:* ${user.numero}
 💰 *SALDO:* R$ ${fmt(user.saldo)}
 🎁 *BÔNUS:* R$ ${fmt(user.bonus)}
-━━━━━━━━━━━━━━━━━━━━`,
+━━━━━━━━━━━━━━━━━━━━
+👇 *Escolha uma opção abaixo para começar:*`,
     'Toque em uma opção abaixo',
     [
       { id: 'btn_saldo', text: '💸 Adicionar Saldo' },
@@ -499,27 +605,28 @@ Tenha acesso a contas de diversos serviços com preços especiais para uso próp
       { id: 'btn_conta', text: '👤 Minha conta' },
       { id: 'btn_associado', text: '💼 Área do Associado' },
       { id: 'btn_suporte', text: '🆘 Contato do Suporte' },
-      { id: 'btn_criador', text: '👨‍💻 Criador do Bot' }
-    ]
+      { id: 'btn_criador', text: '👨‍💻 Criador' }
+    ],
+    user.numero
   );
 }
 
-// ================= BOTÕES =================
+// ================= HANDLERS DE BOTÃO =================
 async function handleBotao(numero, jid, user, id) {
-  if (id === 'btn_saldo') return enviarMenuPix(jid);
+  if (id === 'btn_saldo') return enviarMenuPix(jid, user);
   if (id === 'btn_servicos') return enviarCatalogo(jid);
   if (id === 'btn_conta') return enviarConta(jid, user);
-  if (id === 'btn_associado') return enviarAssociado(jid);
-  if (id === 'btn_suporte') return enviarSuporte(jid);
-  if (id === 'btn_criador') return enviarCriador(jid);
+  if (id === 'btn_associado') return enviarAssociado(jid, user);
+  if (id === 'btn_suporte') return enviarSuporte(jid, user);
+  if (id === 'btn_criador') return enviarCriador(jid, user);
   if (id === 'btn_menu') return enviarMenu(jid, user);
 
   if (id === 'btn_minhas_compras') return enviarMinhasCompras(jid, user);
   if (id === 'btn_resgatar') return iniciarResgate(jid, user);
 
   if (id.startsWith('pix_')) return escolherPix(numero, jid, user, id);
-  if (id === 'pix_confirmar_sim') return confirmarPix(numero, jid, user);
-  if (id === 'pix_confirmar_nao') return cancelarPix(numero, jid, user);
+  if (id === 'btn_pix_copiar') return copiarPix(jid);
+  if (id === 'btn_pix_pago') return confirmarPix(numero, jid, user);
 
   if (id.startsWith('confirmar_compra_')) return confirmarCompra(numero, jid, user, id);
   if (id.startsWith('cancelar_compra_')) return cancelarCompra(numero, jid, user);
@@ -527,26 +634,34 @@ async function handleBotao(numero, jid, user, id) {
   if (id === 'conf_conv_sim') return confirmarConversao(numero, jid, user);
   if (id === 'conf_conv_nao') return cancelarConversao(numero, jid, user);
 
-  if (id === 'btn_pix_copiar') return copiarPix(jid);
-  if (id === 'btn_pix_pago') return confirmarPix(numero, jid, user);
+  if (id.startsWith('ativar_')) return acaoAtivar(jid, id);
+  if (id.startsWith('copiar_email_')) return acaoCopiar(jid, id, 'email');
+  if (id.startsWith('copiar_senha_')) return acaoCopiar(jid, id, 'senha');
 
   return enviarMenu(jid, user);
 }
 
 // ================= PIX =================
-async function enviarMenuPix(jid) {
+async function enviarMenuPix(jid, user) {
   await sendButtons(
     jid,
-`💸 *MENU DE OPÇÕES DE PIX* 💸
+`╭━━━〔 💸 *RECARGA VIA PIX* 〕━━━╮
+┃
+┃ 💰 Escolha um valor ou defina
+┃ ✏️ um valor personalizado.
+┃
+┃ ⚡ *Crédito automático e imediato*
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━━╯
 
-Escolha um dos valores disponíveis para recarregar sua conta ou selecione *"Digite outro valor"* para inserir um valor personalizado.`,
+👇 *Toque em uma opção abaixo:*`,
     'Selecione uma opção',
     [
       { id: 'pix_5', text: '💠 PIX R$ 5,00' },
       { id: 'pix_8', text: '💠 PIX R$ 8,00' },
       { id: 'pix_20', text: '💠 PIX R$ 20,00' },
       { id: 'pix_outro', text: '✏️ Digite outro valor' }
-    ]
+    ],
+    user?.numero
   );
 }
 
@@ -556,7 +671,14 @@ async function escolherPix(numero, jid, user, id) {
     limparEstado(numero);
     estados[numero] = { tipo: 'AGUARDANDO_VALOR_PIX' };
     return sock.sendMessage(jid, {
-      text: `✏️ *Digite abaixo o valor exato* que deseja recarregar.\n\n📌 Exemplo: *15,50*`
+      text:
+`╭━━━〔 ✏️ *VALOR PERSONALIZADO* 〕━━━╮
+┃
+┃ 💬 Digite abaixo o valor exato
+┃ que deseja recarregar.
+┃
+┃ 📌 Exemplo: *15,50*
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`
     });
   }
   const valor = mapa[id];
@@ -569,7 +691,9 @@ async function processarValorPix(numero, jid, user, texto) {
   const max = db.settings.maxPix;
 
   if (isNaN(valor) || valor <= 0) {
-    return avisoValorInvalidoPix(numero, jid);
+    return sock.sendMessage(jid, {
+      text: `⚠️ *Valor inválido!*\n\nDigite apenas números. Exemplo: *15,50*`
+    });
   }
 
   if (valor < min) {
@@ -598,12 +722,9 @@ async function processarValorPix(numero, jid, user, texto) {
   return gerarPix(jid, user, valor);
 }
 
-async function avisoValorInvalidoPix(numero, jid) {
+async function avisoValorInvalidoPix(jid) {
   return sock.sendMessage(jid, {
-    text:
-`⚠️ *Valor inválido!*
-
-Digite apenas números. Exemplo: *15,50*`
+    text: `⚠️ *Valor inválido!*\n\nDigite apenas números. Exemplo: *15,50*\nOu envie *menu* para cancelar.`
   });
 }
 
@@ -611,7 +732,7 @@ async function gerarPix(jid, user, valor) {
   const idCompra = String(Date.now()).slice(-12);
   const expira = new Date(Date.now() + 30 * 60 * 1000);
   const venc = expira.toLocaleString('pt-BR');
-  const pixCode = `00020126580014BR.GOV.BCB.PIX0136${idCompra}520400005303986540${valor.toFixed(2)}5802BR5913DOGUINHA6009SAO PAULO62070503***6304ABCD`;
+  const pixCode = `00020126580014BR.GOV.BCB.PIX0136${idCompra}520400005303986540${valor.toFixed(2)}5802BR5913STORE6009SAO PAULO62070503***6304ABCD`;
 
   estados[user.numero] = {
     tipo: 'PIX_GERADO',
@@ -623,17 +744,18 @@ async function gerarPix(jid, user, valor) {
     await sock.sendMessage(jid, {
       image: qrBuffer,
       caption:
-`💰 *ADICIONAR SALDO COM PIX AUTOMÁTICO* 💠
+`╭━━━〔 💰 *RECARGA AUTOMÁTICA* 〕━━━╮
+┃
+┃ 💠 *Pagamento via PIX*
+┃
+┃ 📲 Escaneie o *QR Code* acima ou
+┃ utilize o *código PIX* enviado abaixo.
+┃
+┃ ⏱️ *Validade:* 30 minutos
+┃ ⚡ *Crédito:* em até 1 minuto após o pagamento
+╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯
 
-⚠️ Você está prestes a adicionar saldo!
-
-Escaneie o *QR Code* acima ou utilize o *código PIX* enviado abaixo.
-
-O PIX expira em *30 minutos*, pague dentro do prazo.
-
-O saldo será creditado em até *1 minuto* após o pagamento.
-
-⚠️ *ADICIONE APENAS O QUE FOR USAR!*
+⚠️ *Adicione apenas o valor que for utilizar.*
 _Não realizamos reembolsos._
 
 ━━━━━━━━❪❃❫━━━━━━━━
@@ -649,24 +771,25 @@ _Não realizamos reembolsos._
 \`${pixCode}\``
     });
   } catch (e) {
-    await sock.sendMessage(jid, { text: 'Erro ao gerar QR Code.' });
+    await sock.sendMessage(jid, { text: '❌ Erro ao gerar QR Code.' });
   }
 
   await sendButtons(
     jid,
-    'Toque em uma opção abaixo para o PIX:',
+    '👇 *O que deseja fazer agora?*',
     'Pagamento PIX',
     [
       { id: 'btn_pix_copiar', text: '📋 Copiar Código PIX' },
       { id: 'btn_pix_pago', text: '✅ Já Paguei' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user.numero
   );
 }
 
 async function copiarPix(jid) {
   return sock.sendMessage(jid, {
-    text: '📋 *Código PIX copiado!*\n\nSe não copiou automaticamente, segure o código da mensagem anterior e copie.'
+    text: '📋 *Código PIX enviado acima.*\n\nSegure o código na mensagem anterior e toque em *Copiar*.'
   });
 }
 
@@ -696,17 +819,12 @@ async function confirmarPix(numero, jid, user) {
       { id: 'btn_servicos', text: '🛍️ Ver Serviços' },
       { id: 'btn_saldo', text: '💸 Novo PIX' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user.numero
   );
 }
 
-async function cancelarPix(numero, jid, user) {
-  limparEstado(numero);
-  await sock.sendMessage(jid, { text: '❌ PIX cancelado.' });
-  return enviarMenu(jid, user);
-}
-
-// ================= CATÁLOGO / SERVIÇOS =================
+// ================= CATÁLOGO =================
 async function enviarCatalogo(jid) {
   const rows = db.products.slice(0, 10).map((p) => ({
     title: p.nome,
@@ -724,12 +842,7 @@ async function enviarCatalogo(jid) {
     '📁 Ver Serviços',
     'Toque para selecionar um item.',
     '📁 Ver Serviços',
-    [
-      {
-        title: 'Assinaturas Disponíveis',
-        rows
-      }
-    ]
+    [{ title: 'Assinaturas Disponíveis', rows }]
   );
 }
 
@@ -754,7 +867,8 @@ async function iniciarCompra(numero, jid, user, prod) {
       [
         { id: 'btn_servicos', text: '📁 Ver Serviços' },
         { id: 'btn_menu', text: '🏠 Menu Principal' }
-      ]
+      ],
+      user.numero
     );
   }
 
@@ -767,7 +881,8 @@ async function iniciarCompra(numero, jid, user, prod) {
         { id: 'btn_saldo', text: '💸 Adicionar Saldo' },
         { id: 'btn_servicos', text: '📁 Ver Serviços' },
         { id: 'btn_menu', text: '🏠 Menu Principal' }
-      ]
+      ],
+      user.numero
     );
   }
 
@@ -791,11 +906,12 @@ Deseja confirmar a compra?`,
     [
       { id: `confirmar_compra_${prod.id}`, text: 'Confirmar ✅' },
       { id: `cancelar_compra_${prod.id}`, text: 'Cancelar ❌' }
-    ]
+    ],
+    user.numero
   );
 }
 
-async function confirmarCompra(numero, jid, user, id) {
+async function confirmarCompra(numero, jid, user) {
   const st = estados[numero];
   if (!st || st.tipo !== 'CONFIRMANDO_COMPRA') {
     return sock.sendMessage(jid, { text: '⚠️ Nenhuma compra pendente.' });
@@ -854,9 +970,9 @@ async function confirmarCompra(numero, jid, user, id) {
     [
       { id: `ativar_${pedido.id}`, text: '▶️ Ativar' },
       { id: `copiar_email_${pedido.id}`, text: '📋 Copiar E-mail' },
-      { id: `copiar_senha_${pedido.id}`, text: '🔑 Copiar Senha' },
-      { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+      { id: `copiar_senha_${pedido.id}`, text: '🔑 Copiar Senha' }
+    ],
+    user.numero
   );
 
   await sendButtons(
@@ -864,10 +980,11 @@ async function confirmarCompra(numero, jid, user, id) {
     'O que deseja fazer agora?',
     'Pós-compra',
     [
-      { id: 'btn_conta', text: '👤 Minha Conta' },
+      { id: 'btn_minhas_compras', text: '🧾 Minhas Compras' },
       { id: 'btn_servicos', text: '🛍️ Ver Serviços' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user.numero
   );
 }
 
@@ -875,6 +992,32 @@ async function cancelarCompra(numero, jid, user) {
   limparEstado(numero);
   await sock.sendMessage(jid, { text: '❌ Compra cancelada.' });
   return enviarMenu(jid, user);
+}
+
+// ================= AÇÕES PÓS-COMPRA =================
+async function acaoAtivar(jid, id) {
+  const pedidoId = id.replace('ativar_', '');
+  const pedido = db.orders.find((o) => o.id === pedidoId);
+  if (!pedido) return sock.sendMessage(jid, { text: '⚠️ Pedido não encontrado.' });
+  await sock.sendMessage(jid, {
+    text: `▶️ *Link de ativação:*\n\n${pedido.link}\n\nToque no link acima para abrir.`
+  });
+}
+
+async function acaoCopiar(jid, id, tipo) {
+  const pedidoId = id.replace(`copiar_${tipo}_`, '');
+  const pedido = db.orders.find((o) => o.id === pedidoId);
+  if (!pedido) return sock.sendMessage(jid, { text: '⚠️ Pedido não encontrado.' });
+
+  if (tipo === 'email') {
+    await sock.sendMessage(jid, {
+      text: `📋 *E-mail:*\n\`${pedido.email}\`\n\nSegure para copiar.`
+    });
+  } else {
+    await sock.sendMessage(jid, {
+      text: `🔑 *Senha:*\n\`${pedido.senha}\`\n\nSegure para copiar.`
+    });
+  }
 }
 
 // ================= MINHA CONTA =================
@@ -896,7 +1039,8 @@ async function enviarConta(jid, user) {
       { id: 'btn_minhas_compras', text: '🛍️ Minhas Compras' },
       { id: 'btn_resgatar', text: '💰 Resgatar Saldo' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user.numero
   );
 }
 
@@ -905,15 +1049,14 @@ async function iniciarResgate(jid, user) {
   if (user.bonus <= 0) {
     return sendButtons(
       jid,
-`🎁 *Você possui R$ 0,00 em bônus.*
-
-No momento não há bônus disponível para conversão em saldo.`,
+      `🎁 *Você possui R$ 0,00 em bônus.*\n\nNo momento não há bônus disponível para conversão em saldo.`,
       'Escolha uma opção',
       [
         { id: 'btn_saldo', text: '💸 Adicionar Saldo' },
         { id: 'btn_servicos', text: '📁 Ver Serviços' },
         { id: 'btn_menu', text: '🏠 Menu Principal' }
-      ]
+      ],
+      user.numero
     );
   }
 
@@ -937,7 +1080,7 @@ Você tem 80 segundos para responder.`
   });
 }
 
-async function avisoConversaoInvalida(numero, jid, user) {
+async function avisoConversaoInvalida(jid) {
   return sock.sendMessage(jid, {
     text: `⚠️ *Valor inválido!* Digite apenas números. Exemplo: *1* ou *1,50*.`
   });
@@ -947,7 +1090,7 @@ async function processarConversaoBonus(numero, jid, user, texto) {
   const valor = parseFloat(String(texto).replace(',', '.'));
 
   if (isNaN(valor) || valor <= 0) {
-    return avisoConversaoInvalida(numero, jid, user);
+    return avisoConversaoInvalida(jid);
   }
 
   if (valor < 1) {
@@ -977,7 +1120,8 @@ Deseja converter *R$ ${fmt(valor)}* em saldo?`,
     [
       { id: 'conf_conv_sim', text: 'Confirmar ✅' },
       { id: 'conf_conv_nao', text: 'Cancelar ❌' }
-    ]
+    ],
+    user.numero
   );
 }
 
@@ -1005,7 +1149,8 @@ async function confirmarConversao(numero, jid, user) {
       { id: 'btn_servicos', text: '🛍️ Assinaturas Premium' },
       { id: 'btn_conta', text: '👤 Minha Conta' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user.numero
   );
 }
 
@@ -1026,7 +1171,8 @@ async function enviarMinhasCompras(jid, user) {
       [
         { id: 'btn_servicos', text: '🛍️ Ver Serviços' },
         { id: 'btn_menu', text: '🏠 Menu Principal' }
-      ]
+      ],
+      user.numero
     );
   }
 
@@ -1048,7 +1194,8 @@ async function enviarMinhasCompras(jid, user) {
       [
         { id: 'btn_servicos', text: '🛍️ Ver Serviços' },
         { id: 'btn_menu', text: '🏠 Menu Principal' }
-      ]
+      ],
+      user.numero
     );
   });
 
@@ -1069,7 +1216,7 @@ async function enviarMinhasCompras(jid, user) {
 }
 
 // ================= OUTRAS TELAS =================
-async function enviarAssociado(jid) {
+async function enviarAssociado(jid, user) {
   await sendButtons(
     jid,
 `💼 *ÁREA DO ASSOCIADO*
@@ -1080,11 +1227,12 @@ Fale com o suporte para liberar seu acesso.`,
     [
       { id: 'btn_suporte', text: '🆘 Suporte' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user?.numero
   );
 }
 
-async function enviarSuporte(jid) {
+async function enviarSuporte(jid, user) {
   await sendButtons(
     jid,
 `👤 *SUPORTE OFICIAL*
@@ -1093,11 +1241,12 @@ async function enviarSuporte(jid) {
     'Escolha uma opção',
     [
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user?.numero
   );
 }
 
-async function enviarCriador(jid) {
+async function enviarCriador(jid, user) {
   await sendButtons(
     jid,
 `👨‍💻 *CRIADOR*
@@ -1107,7 +1256,8 @@ Fale com o criador pelo suporte oficial.`,
     [
       { id: 'btn_suporte', text: '🆘 Suporte' },
       { id: 'btn_menu', text: '🏠 Menu Principal' }
-    ]
+    ],
+    user?.numero
   );
 }
 
@@ -1115,10 +1265,25 @@ Fale com o criador pelo suporte oficial.`,
 (async () => {
   loadLocal();
   await loadMongo();
+  await restoreAuthFromMongo();
+
+  // Se já existir sessão registrada salva, reconecta sozinho
+  try {
+    const credsPath = path.join('./auth', 'creds.json');
+    if (fs.existsSync(credsPath)) {
+      const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+      if (creds.registered) {
+        console.log('🔄 Sessão registrada encontrada. Reconectando...');
+        iniciarWhats(null, null, false);
+      }
+    }
+  } catch (e) {
+    console.log('Sem sessão salva para reconectar.');
+  }
+
   console.log('✅ Bot iniciado. Envie /pair NUMERO no Telegram.');
 })();
 
-// fallback polling error
 tg.on('polling_error', (err) => {
   console.error('polling_error:', err.message);
 });
